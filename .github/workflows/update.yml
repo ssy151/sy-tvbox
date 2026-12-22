@@ -1,0 +1,119 @@
+name: Update TVBox config
+
+on:
+  schedule:
+    # 21:30 UTC = 05:30 Beijing time, daily
+    - cron: '30 21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+# 手动触发与定时运行互斥排队，避免两轮同时推送互相覆盖
+concurrency:
+  group: update-tvbox
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Fetch, probe and merge sources
+        id: merge
+        run: |
+          set +e
+          python merge.py 2>&1 | tee merge.log
+          code=${PIPESTATUS[0]}
+          if [ $code -ne 0 ]; then
+            if grep -q "^\[abort\]" merge.log; then
+              echo "::warning::merge.py 保护性退出（熔断/源不足），保留上一版配置"
+              echo "fused=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            exit $code
+          fi
+
+      - name: Commit if changed
+        id: commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- peter_tvbox_pro.json probe/ && [ -z "$(git status --porcelain -- probe/)" ]; then
+            echo "No changes in merged config."
+          else
+            git add peter_tvbox_pro.json probe/
+            git commit -m "Auto-update merged TVBox config"
+            pushed=0
+            for i in 1 2 3; do
+            if git pull --rebase origin main && git push; then pushed=1; break; fi
+            git rebase --abort 2>/dev/null || true
+            if [ "$i" -lt 3 ]; then echo "push 失败，10 秒后重试（第 $i 次）"; sleep 10; fi
+            done
+            if [ "$pushed" != "1" ]; then echo "::error::push 重试 3 次仍失败"; exit 1; fi
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Purge jsDelivr cache（让 CDN 立即跟上新配置，失败不拦更新）
+        # 三份成品都清：总和版/分类版由 merge.py 在管线内自提交，
+        # 不经过上面的 commit 步骤，只在 changed 时清会漏掉它们；
+        # 每轮都清一次代价极低，清失败也不拦更新。
+        run: |
+          for f in peter_tvbox_pro.json tvbox-all.json tvbox-categories.json; do
+            curl -s "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/$f" || true
+            echo
+          done
+
+      - name: 心跳保活（防 GitHub 60 天无活动停用定时任务）
+        if: steps.merge.outputs.fused != 'true'
+        # 不用 if: always()（与上游仓库做法对齐）：合并步骤失败时心跳提交会把
+        # 失败轮伪装成有活动，让坏掉的管线看起来还活着；默认 success() 门控即可
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          last=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          if [ $(( (now - last) / 86400 )) -ge 25 ]; then
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
+            git add .heartbeat
+            git commit -m "heartbeat: 保活定时任务"
+            pushed=0
+            for i in 1 2 3; do
+            if git pull --rebase origin main && git push; then pushed=1; break; fi
+            git rebase --abort 2>/dev/null || true
+            if [ "$i" -lt 3 ]; then echo "push 失败，10 秒后重试（第 $i 次）"; sleep 10; fi
+            done
+            if [ "$pushed" != "1" ]; then echo "::error::push 重试 3 次仍失败"; exit 1; fi
+          else
+            echo "仓库近期有活动，无需心跳提交"
+          fi
+
+      - name: 成功自动关失败 issue（自愈闭环）
+        if: success() && steps.merge.outputs.fused != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          nums=$(gh issue list --state open --limit 100 --json number,title --jq '.[] | select(.title | contains("TVBox 自动更新失败")) | .number')
+          for n in $nums; do
+            gh issue close "$n" --comment "✅ TVBox 自动更新本轮已跑成功，自愈完成，自动关闭本单。成功运行记录：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" || echo "::warning::关闭失败 issue #$n 未成功，下轮成功时再试"
+            echo "已自动关闭失败 issue #$n"
+          done
+          [ -z "$nums" ] && echo "无 open 失败 issue，无需关闭。"
+
+      - name: 失败留痕（开 issue，不覆盖好配置）
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          num=$(gh issue list --search "TVBox 自动更新失败 in:title state:open" --json number --jq '.[0].number // empty')
+          body="本轮自动更新失败，上一版好配置未被覆盖。运行记录：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} 。下一轮定时运行会自动重试。"
+          if [ -n "$num" ]; then gh issue comment "$num" --body "$body"; else gh issue create --title "⚠️ TVBox 自动更新失败（待处理）" --body "$body"; fi
