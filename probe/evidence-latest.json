@@ -1,8 +1,8 @@
 {
- "run_date": "2026-12-25",
+ "run_date": "2026-12-26",
  "counts": {
   "sites": 219,
-  "parses": 20,
+  "parses": 19,
   "lives": 8,
   "prev_sites": 219
  },
@@ -332,9 +332,12 @@
  "categories_probe": {
   "probed": 120,
   "alive": 113,
-  "uncertain": 5,
-  "dead_confirmed": 2,
-  "removed": []
+  "uncertain": 4,
+  "dead_confirmed": 3,
+  "removed": [
+   "影视·单仓｜dxawi（lhw828 收录）",
+   "影视·单仓｜游魂┃牛播一（lhw828 收录）"
+  ]
  },
  "zero_contrib_sources": [
   "k4",
